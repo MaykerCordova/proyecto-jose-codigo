@@ -1,0 +1,72 @@
+Versión 1: Correo Técnico (Para Parametrización / Analítica de Fraude / TI)
+Asunto: Propuesta de parametrización en Monitor Plus® (Reg. 8750) – Control ante testeo, evento administrativo y drenaje a beneficiario nuevo
+Estimados,
+A raíz del análisis de un caso reciente de toma de cuenta / robo de dispositivo, identificamos un modus operandi recurrente que actualmente no está siendo contenido de forma oportuna: transferencia inicial de prueba a un beneficiario nuevo → generación de liquidez o ampliación de capacidad (desembolso / cambio de límite) → ráfaga de transferencias de mayor monto en cuestión de minutos.
+Dado que tanto las transacciones monetarias (terceros e inmediatas) como las administrativas (desembolsos y cambios de límite) ingresan de forma consolidada en el Registro 8750, propongo implementar una regla de doble capa aprovechando las llaves existentes (K32 y K05) y los valores previos (LAST1–LAST5) de las DDS+.
+1. Arquitectura de Llaves (DDS+) en Registro 8750
+| Llave / Acumulador | Agrupación | Filtro de acumulación | Uso en la regla |
+|---|---|---|---|
+| K32 (existente) | Cliente + Beneficiario | Solo Transferencias a terceros e inmediatas aprobadas. | Validar beneficiario nuevo (COUNTMP = 0) y obtener tiempos/montos previos (LAST1, LAST2) hacia el mismo destino. |
+| K_Admin (nuevo acumulador) | Código Cliente | Solo Desembolsos y Cambios de límite (terceros, inmediatas, servicios). | Registrar el timestamp del último evento administrativo (LAST1 en segundos) para cruzarlo con las transferencias. |
+| K05 (existente – opcional) | Beneficiario | Transferencias aprobadas a nivel banco. | Usar COUNTMP = 0 solo como agravante (subir score o priorizar declinación), no como filtro obligatorio. |
+2. Lógica de Parametrización (Doble Cobertura)
+Las condiciones evalúan Transferencias a terceros y Transferencias inmediatas, cubriendo dos escenarios mediante un OR (o dos reglas hermanas):
+ * Variante A — Patrón completo sobre el mismo beneficiario (Testeo → Evento Admin → Salida fuerte / Ráfaga):
+   * Nivel 1 (Alerta Temprana — 1ra salida post-evento):
+     * K32_COUNTMP = 0 (sin historial cliente–beneficiario el mes previo).
+     * K_Admin_LAST1_seg <= 3,600 (evento administrativo en los últimos 60 min).
+     * K_Admin_LAST1_seg < K32_LAST1_seg Y K32_LAST1_seg <= 14,400 (confirma que hubo una transferencia de prueba al mismo beneficiario antes del evento admin, dentro de las últimas 4 horas).
+     * Monto_Actual > Monto(K32_LAST1) Y Monto_Actual >= S/ 2,000.
+     * Acción: Generar alerta prioritaria en línea.
+   * Nivel 2 (Alerta Crítica / Declinación — 2da salida en ráfaga post-evento):
+     * K32_COUNTMP = 0.
+     * K32_LAST1_seg < K_Admin_LAST1_seg < K32_LAST2_seg (valida la secuencia exacta: Testeo → Evento Admin → 1ra salida → 2da salida).
+     * K32_LAST1_seg <= 1,200 (ráfaga entre salidas de hasta 20 min) y K_Admin_LAST1_seg <= 3,600.
+     * Monto_Actual >= S/ 5,000 (o acumulado diario en K32 >= S/ 8,000).
+     * Acción: Alerta crítica + Declinación en línea / Bloqueo preventivo.
+ * Variante B — Red de respaldo sin testeo previo (Evento Admin → Salida directa a beneficiario/empresa nueva):
+   * Objetivo: Cubrir los casos donde el defraudador no realiza una prueba previa o cambia a un beneficiario distinto (ej. un comercio o empresa nueva) inmediatamente después de ampliar límites o desembolsar, donde K32_LAST1 llegaría vacío.
+   * Condición:
+     * K32_COUNTMP = 0 (beneficiario sin historial con el cliente el mes previo).
+     * K_Admin_LAST1_seg <= 1,800 (desembolso o cambio de límite ejecutado en los últimos 30 minutos).
+     * Monto_Actual >= S/ 5,000 (sugerido >= S/ 3,000 cuando el evento previo sea un Desembolso).
+   * Acción: Alerta crítica / Declinación según calibración.
+3. Consideraciones Técnicas Críticas
+ * No contaminar K32 con desembolsos: Se detectó que el evento de desembolso llega con el correo del cliente en el campo Beneficiario. Debe confirmarse que K32 filtre exclusivamente transferencias monetarias (terceros/inmediatas) para evitar registros Cliente + Correo.
+ * Restricción de DDS+ duplicada: Si ya existe una DDS+ agrupada únicamente por Código Cliente en el Registro 8750, no crear una nueva llave igual; incorporar un acumulador filtrado dentro de la DDS+ existente (o agrupar por Cliente + Flag_Admin).
+ * Calibración de ventanas temporales: En la simulación con el caso real, el testeo ocurrió 67–77 minutos antes del vaciado y la ráfaga entre transferencias fue de 10 a 18 minutos. Por ello se plantean márgenes holgados (4 horas para el testeo y 20 minutos para la ráfaga), considerando además que Monitor calcula los segundos según su hora de procesamiento.
+ * Uso adecuado de K05: Mantener K05 = 0 fuera de las condiciones obligatorias evita puntos ciegos frente a pagos hacia comercios/empresas conocidas o cuentas mula que ya recibieron abonos de otras víctimas el mes anterior.
+4. Plan de Implementación Sugerido
+ * Confirmar los códigos exactos de transacción en el Registro 8750 (Terceros, Inmediatas, Desembolso y Cambios de límite).
+ * Subir ambas variantes en modo monitoreo (solo alerta) durante 1 a 2 semanas para medir tasa de falsos positivos (ej. clientes legítimos que amplían límite para un pago único) y ajustar pisos de monto.
+ * Activar la declinación automática (confirmando si el canal opera en modo síncrono) o bloqueo preventivo tras validar la estabilidad.
+Quedo atento para revisar los códigos del Registro 8750 y coordinar el pase a pruebas.
+Saludos cordiales,
+[Tu Nombre]
+[Tu Cargo]
+Versión 2: Correo Explicativo / Ejecutivo (Para Jefatura / Gerencia de Prevención de Fraudes)
+Asunto: Propuesta de nuevo control preventivo en Monitor Plus® frente a fraude con desembolsos y cambios de límite
+Estimados,
+Les comparto una propuesta de mejora en nuestras reglas de monitoreo transaccional (Monitor Plus®) diseñada a partir del análisis de un evento reciente de fraude por robo/toma de cuenta [indicar ID o fecha del caso], donde el atacante logró ejecutar múltiples transferencias durante varias horas sin ser detenido.
+1. El patrón de fraude identificado
+Observamos una secuencia clara en dos momentos del ataque:
+ * Prueba y escalamiento: El defraudador realiza primero una transferencia pequeña hacia un beneficiario nuevo para validar acceso y operatividad; luego ejecuta un desembolso o cambio de límite y, apenas 3 minutos después, inicia salidas sucesivas de montos altos hacia esa misma cuenta.
+ * Salto a un nuevo destino: Más adelante, tras volver a modificar los límites de transferencias, envía en menos de 3 minutos un monto elevado hacia un comercio/beneficiario distinto, sin realizar ninguna prueba previa.
+2. Propuesta de solución: Doble barrera de protección
+Dado que Monitor Plus® ya recibe tanto las transferencias como los desembolsos y cambios de límite en un mismo flujo (Registro 8750), podemos implementar un control preventivo con dos capas complementarias sin requerir desarrollos externos:
+ * Primera barrera (Detección de prueba + evento administrativo + ráfaga):
+   Identifica cuando un cliente transfiere a un beneficiario nuevo (sin historial en el mes previo), realiza un desembolso o cambio de límite y, posteriormente, vuelve a transferir montos crecientes al mismo destinatario en intervalos cortos (hasta 20 minutos).
+   * Respuesta escalonada: Genera una alerta temprana en la primera transferencia posterior al desembolso/cambio de límite, y declina o bloquea preventivamente en la siguiente transferencia de la ráfaga.
+ * Segunda barrera — Red de respaldo (Evento administrativo + salida fuerte inmediata):
+   Diseñada específicamente para que el fraude no se escape si el atacante omite la prueba inicial o cambia de cuenta destino (como ocurrió con el envío al comercio tras el cambio de límite). Dispara una acción inmediata cuando, dentro de los 30 minutos posteriores a un desembolso o cambio de límite, se intenta una transferencia de monto relevante (desde S/ 5,000, o S/ 3,000 si proviene de un desembolso) hacia un beneficiario con el que el cliente no operó el mes anterior.
+3. Impacto estimado sobre el caso analizado
+Al simular este diseño sobre la línea de tiempo del caso real:
+ * La primera barrera habría generado una alerta temprana a los 3 minutos del desembolso (en la transferencia de S/ 2,000) y habría detenido el ataque 10 minutos después (en la transferencia de S/ 9,950), evitando la salida de más de S/ 26,500 adicionales.
+ * Incluso en el escenario hipotético de que el primer bloque no se hubiera detenido, la segunda barrera habría frenado la transferencia inmediata de S/ 7,500 ocurrida 3 minutos después del cambio de límite.
+4. Control de falsos positivos y siguientes pasos
+Para evitar fricción innecesaria con clientes legítimos, ambas barreras exigen que el destinatario no tenga historial previo con el cliente durante el mes anterior (evitando alertar pagos habituales a familiares o proveedores). Asimismo, proponemos desplegar el control inicialmente en modo monitoreo (solo alerta) durante 1 a 2 semanas para calibrar los umbrales de monto y validar el volumen operativo antes de habilitar la declinación o el bloqueo automático.
+Si están de acuerdo con el enfoque, coordinamos una breve reunión con el equipo de parametrización para validar los códigos exactos de las operaciones administrativas y pasar la regla a fase de pruebas.
+Saludos cordiales,
+[Tu Nombre]
+[Tu Cargo]
+¿Quieres que le agregue también una pequeña tabla visual comparativa de la línea de tiempo del caso real (anónimo) dentro de la Versión 2 para que a tu jefatura le quede todavía más gráfico el ahorro en soles?
